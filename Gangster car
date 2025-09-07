@@ -1,0 +1,455 @@
+import pygame
+import sys
+import random
+import math
+
+# ---------------------------
+# Criminal Russia Gangster 2D
+# Single-file Pygame demo with:
+# - Player walking / entering & driving cars
+# - Police AI that spawns and chases on crime
+# - Simple shops (buy health)
+# ---------------------------
+
+pygame.init()
+WIDTH, HEIGHT = 1024, 720
+SCREEN = pygame.display.set_mode((WIDTH, HEIGHT))
+pygame.display.set_caption("Criminal Russia Gangster 2D - Demo")
+CLOCK = pygame.time.Clock()
+FPS = 60
+
+# Colors
+WHITE = (245, 245, 245)
+BLACK = (10, 10, 10)
+RED = (200, 30, 30)
+GREEN = (40, 180, 40)
+BLUE = (55, 120, 200)
+YELLOW = (240, 200, 40)
+GREY = (150, 150, 150)
+DARK = (30, 30, 30)
+
+FONT = pygame.font.SysFont(None, 22)
+BIG_FONT = pygame.font.SysFont(None, 36)
+
+# Utility
+def draw_text(surf, text, pos, color=BLACK, font=FONT):
+    surf.blit(font.render(text, True, color), pos)
+
+def clamp(v, a, b):
+    return max(a, min(b, v))
+
+# ---------------------------
+# Entities: Player, Car, Police, Shop
+# ---------------------------
+class Player(pygame.sprite.Sprite):
+    def __init__(self, x, y):
+        super().__init__()
+        self.base_image = pygame.Surface((36, 36), pygame.SRCALPHA)
+        pygame.draw.polygon(self.base_image, BLUE, [(18,0),(36,36),(0,36)])
+        self.image = self.base_image
+        self.rect = self.image.get_rect(center=(x,y))
+        self.pos = pygame.Vector2(x,y)
+        self.speed = 3.2
+        self.health = 100
+        self.money = 50
+        self.in_car = False
+        self.current_car = None
+        self.facing = pygame.Vector2(0, -1)
+        self.wanted = 0  # wanted level (0-5)
+        self.wanted_timer = 0  # time until wanted decreases
+
+    def update(self, keys, dt):
+        if self.in_car:
+            # Player sprite invisible / position tethered to car in main loop
+            return
+
+        mv = pygame.Vector2(0,0)
+        if keys[pygame.K_w]: mv.y -= 1
+        if keys[pygame.K_s]: mv.y += 1
+        if keys[pygame.K_a]: mv.x -= 1
+        if keys[pygame.K_d]: mv.x += 1
+        if mv.length_squared() > 0:
+            mv = mv.normalize()
+            self.facing = mv
+            self.pos += mv * self.speed * dt
+            self.rect.center = (round(self.pos.x), round(self.pos.y))
+
+        # Wanted level decay over time
+        if self.wanted > 0:
+            self.wanted_timer -= dt
+            if self.wanted_timer <= 0:
+                self.wanted -= 1
+                self.wanted_timer = 5.0  # seconds between drops
+
+    def draw(self, surf):
+        if not self.in_car:
+            # rotate to face direction
+            angle = -math.degrees(math.atan2(self.facing.y, self.facing.x)) - 90
+            rotated = pygame.transform.rotate(self.base_image, angle)
+            r = rotated.get_rect(center=self.rect.center)
+            surf.blit(rotated, r.topleft)
+
+    def commit_crime(self):
+        # Crime increases wanted level and spawns police
+        self.wanted = clamp(self.wanted + 2, 0, 5)
+        self.wanted_timer = 6.0
+        # lose a little money chance (ruckus)
+        loss = random.randint(0, 20)
+        self.money = max(0, self.money - loss)
+        return self.wanted
+
+class Car(pygame.sprite.Sprite):
+    def __init__(self, x, y, color=GREY):
+        super().__init__()
+        self.base = pygame.Surface((58, 34), pygame.SRCALPHA)
+        pygame.draw.rect(self.base, color, (0,0,58,34), border_radius=6)
+        pygame.draw.rect(self.base, DARK, (6,6,46,22), border_radius=4)
+        self.image = self.base
+        self.rect = self.image.get_rect(center=(x,y))
+        self.pos = pygame.Vector2(x,y)
+        self.vel = pygame.Vector2(0,0)
+        self.angle = 0  # degrees; 0 pointing up
+        self.acceleration = 160.0  # pixels/s^2
+        self.max_speed = 280.0  # px/s
+        self.brake = 200.0
+        self.turn_speed = 160.0  # degrees/s
+        self.friction = 0.96
+        self.driver = None  # reference to player if occupied
+
+    def update(self, keys, dt):
+        # simple physics movement if occupied
+        if self.driver:
+            # forward/back
+            forward = pygame.Vector2(math.sin(math.radians(self.angle)), -math.cos(math.radians(self.angle)))
+            accel = 0.0
+            if keys[pygame.K_w]:
+                accel += self.acceleration
+            if keys[pygame.K_s]:
+                accel -= self.brake
+            # update velocity
+            self.vel += forward * accel * dt
+            # clamp speed
+            if self.vel.length() > self.max_speed:
+                self.vel.scale_to_length(self.max_speed)
+            # turning
+            if keys[pygame.K_a]:
+                self.angle += self.turn_speed * dt * (self.vel.length() / self.max_speed)
+            if keys[pygame.K_d]:
+                self.angle -= self.turn_speed * dt * (self.vel.length() / self.max_speed)
+        else:
+            # if no driver, idle friction
+            self.vel *= 0.985
+
+        # apply friction
+        self.vel *= self.friction
+        self.pos += self.vel * dt
+        self.rect.center = (round(self.pos.x), round(self.pos.y))
+        # keep on screen
+        self.pos.x = clamp(self.pos.x, 0 + self.rect.width//2, WIDTH - self.rect.width//2)
+        self.pos.y = clamp(self.pos.y, 0 + self.rect.height//2, HEIGHT - self.rect.height//2)
+        self.rect.center = (round(self.pos.x), round(self.pos.y))
+
+    def draw(self, surf):
+        rotated = pygame.transform.rotate(self.base, self.angle)
+        surf.blit(rotated, rotated.get_rect(center=self.rect.center).topleft)
+
+class Police(pygame.sprite.Sprite):
+    def __init__(self, x, y):
+        super().__init__()
+        self.image = pygame.Surface((34, 34), pygame.SRCALPHA)
+        pygame.draw.circle(self.image, (10,10,150), (17,17), 17)
+        pygame.draw.circle(self.image, WHITE, (17,17), 7)
+        self.rect = self.image.get_rect(center=(x,y))
+        self.pos = pygame.Vector2(x,y)
+        self.speed = 2.5
+        self.target = None  # usually the player
+        self.catch_timer = 0.0  # time chasing
+
+    def update(self, dt):
+        if not self.target:
+            return
+        # simple chase
+        dir_vec = self.target.pos - self.pos
+        dist = dir_vec.length()
+        if dist > 0.1:
+            dir_vec = dir_vec.normalize()
+            self.pos += dir_vec * self.speed * dt * (1.0 + (0.2 * self.target.wanted))
+            self.rect.center = (round(self.pos.x), round(self.pos.y))
+        # if close enough, "catch" player
+        if self.rect.colliderect(self.target.rect):
+            # reduce player's health & money
+            self.target.health = max(0, self.target.health - 0.5)
+            if random.random() < 0.02:
+                fine = random.randint(5, 25)
+                self.target.money = max(0, self.target.money - fine)
+
+class Shop:
+    def __init__(self, x, y, name="Shop"):
+        self.pos = pygame.Vector2(x,y)
+        self.rect = pygame.Rect(x-28, y-28, 56, 56)
+        self.name = name
+
+    def draw(self, surf):
+        pygame.draw.rect(surf, (180,120,40), self.rect, border_radius=6)
+        pygame.draw.rect(surf, (120,80,20), (self.rect.x+6, self.rect.y+6, self.rect.width-12, self.rect.height-12), border_radius=4)
+        draw_text(surf, self.name, (self.rect.x+4, self.rect.y-18), color=BLACK)
+
+# ---------------------------
+# World setup
+# ---------------------------
+player = Player(WIDTH//2, HEIGHT//2)
+cars = pygame.sprite.Group()
+police_group = pygame.sprite.Group()
+all_sprites = pygame.sprite.Group()
+
+# Create some cars around the map
+for i in range(5):
+    c = Car(random.randint(80, WIDTH-80), random.randint(80, HEIGHT-80),
+            color=(random.randint(60,220), random.randint(60,220), random.randint(60,220)))
+    cars.add(c)
+
+# Shops
+shops = [Shop(120, 120, "Auto Shop"), Shop(900, 150, "Clinic"), Shop(900, 600, "Market")]
+
+# Boundaries / Obstacles (just rectangles)
+obstacles = [
+    pygame.Rect(300, 160, 420, 40),
+    pygame.Rect(160, 420, 280, 60),
+    pygame.Rect(620, 420, 280, 60)
+]
+
+# Utility functions
+def spawn_police_around(player, count=2):
+    for _ in range(count):
+        offset = pygame.Vector2(random.randint(-200,200), random.randint(-200,200))
+        pos = player.pos + offset
+        pos.x = clamp(pos.x, 20, WIDTH-20)
+        pos.y = clamp(pos.y, 20, HEIGHT-20)
+        p = Police(pos.x, pos.y)
+        p.target = player
+        police_group.add(p)
+
+def find_nearby_car(player, radius=48):
+    for car in cars:
+        if car.rect.collidepoint(player.rect.center) or car.pos.distance_to(player.pos) < radius:
+            return car
+    return None
+
+def is_near_shop(player, shop, radius=48):
+    return player.pos.distance_to(shop.pos) <= radius
+
+# ---------------------------
+# Main loop
+# ---------------------------
+def main():
+    global player
+    running = True
+    dt = 1.0 / FPS
+    crime_cooldown = 0.0
+    info_message = ""
+    info_timer = 0.0
+
+    while running:
+        CLOCK.tick(FPS)
+        keys = pygame.key.get_pressed()
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+
+            # Key down actions
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_e:
+                    # Enter/exit car
+                    if not player.in_car:
+                        nearby = find_nearby_car(player)
+                        if nearby and nearby.driver is None:
+                            # Enter car
+                            player.in_car = True
+                            player.current_car = nearby
+                            nearby.driver = player
+                            # set player's position to car center (hidden)
+                            player.pos = nearby.pos
+                            player.rect.center = nearby.rect.center
+                            info_message = "Entered car (E to exit)"
+                            info_timer = 2.2
+                        else:
+                            info_message = "No usable car nearby"
+                            info_timer = 1.6
+                    else:
+                        # Exit current car
+                        car = player.current_car
+                        if car:
+                            # eject to side if free
+                            exit_pos = car.pos + pygame.Vector2(math.cos(math.radians(car.angle))*40, math.sin(math.radians(car.angle))*40)
+                            player.pos = exit_pos
+                            player.rect.center = (round(player.pos.x), round(player.pos.y))
+                            player.in_car = False
+                            car.driver = None
+                            player.current_car = None
+                            info_message = "Exited car"
+                            info_timer = 1.2
+
+                if event.key == pygame.K_k:
+                    # Commit a crime: raises wanted level and spawns police
+                    if crime_cooldown <= 0:
+                        new_wanted = player.commit_crime()
+                        spawn_police_around(player, count=1 + new_wanted//2)
+                        crime_cooldown = 4.0  # seconds until can commit again
+                        info_message = f"Crime committed! Wanted level: {new_wanted}"
+                        info_timer = 2.4
+                    else:
+                        info_message = "You are too calm to commit another crime yet..."
+                        info_timer = 1.2
+
+                if event.key == pygame.K_f:
+                    # Interact with shop if near one
+                    bought = False
+                    for shop in shops:
+                        if is_near_shop(player, shop, radius=64):
+                            if shop.name == "Clinic":
+                                # heal
+                                if player.money >= 25:
+                                    player.money -= 25
+                                    player.health = min(100, player.health + 40)
+                                    info_message = "Healed +40 HP for $25"
+                                    info_timer = 2.0
+                                    bought = True
+                                else:
+                                    info_message = "Not enough money to heal"
+                                    info_timer = 1.6
+                            elif shop.name == "Auto Shop":
+                                if player.money >= 60:
+                                    player.money -= 60
+                                    # spawn a car near player
+                                    c = Car(player.pos.x + 50, player.pos.y, color=(random.randint(20,200), random.randint(20,200), random.randint(20,200)))
+                                    cars.add(c)
+                                    info_message = "Bought cheap car for $60"
+                                    info_timer = 2.0
+                                    bought = True
+                                else:
+                                    info_message = "Not enough money"
+                                    info_timer = 1.6
+                            elif shop.name == "Market":
+                                if player.money >= 10:
+                                    player.money -= 10
+                                    player.health = min(100, player.health + 8)
+                                    info_message = "Bought food +8 HP ($10)"
+                                    info_timer = 2.0
+                                    bought = True
+                                else:
+                                    info_message = "Not enough money"
+                                    info_timer = 1.6
+                            break
+                    if not bought and info_message == "":
+                        info_message = "No shop nearby"
+                        info_timer = 1.2
+
+        # Update dt
+        dt = CLOCK.get_time() / 1000.0
+        if dt <= 0:
+            dt = 1.0 / FPS
+
+        # Update cooldowns/timers
+        if crime_cooldown > 0:
+            crime_cooldown -= dt
+        if info_timer > 0:
+            info_timer -= dt
+            if info_timer <= 0:
+                info_message = ""
+
+        # Update player (if not in car)
+        player.update(keys, dt)
+
+        # Update cars
+        for car in list(cars):
+            car.update(keys, dt)
+            # collision with obstacles - simple push out
+            for ob in obstacles:
+                if car.rect.colliderect(ob):
+                    # push back a little
+                    car.pos -= car.vel * 0.02
+                    car.vel *= -0.3
+                    car.rect.center = (round(car.pos.x), round(car.pos.y))
+
+        # If player in car, tether player to car position
+        if player.in_car and player.current_car:
+            # move player pos to car center
+            player.pos = player.current_car.pos
+            player.rect.center = player.current_car.rect.center
+
+        # Update police
+        for p in list(police_group):
+            p.update(dt)
+            # if far away and no wanted, despawn
+            if player.wanted == 0:
+                # slowly remove police when no wanted
+                if p.pos.distance_to(player.pos) > 600:
+                    police_group.remove(p)
+            # if police catches player too many times, reduce wanted
+            if player.health <= 0:
+                # simulate arrest: drop money and reset player
+                drop = player.money // 2
+                player.money -= drop
+                player.health = 60
+                player.pos = pygame.Vector2(WIDTH//2, HEIGHT//2)
+                player.rect.center = (round(player.pos.x), round(player.pos.y))
+                player.in_car = False
+                if player.current_car:
+                    player.current_car.driver = None
+                    player.current_car = None
+                player.wanted = 0
+                police_group.empty()
+                info_message = "Arrested! Lost some money, returned to center."
+                info_timer = 3.2
+
+        # Draw
+        SCREEN.fill((200, 200, 210))  # subtle ground
+
+        # Draw roads / obstacles simple
+        for ob in obstacles:
+            pygame.draw.rect(SCREEN, (100,100,100), ob)
+        # Draw shops
+        for shop in shops:
+            shop.draw(SCREEN)
+
+        # Draw cars beneath player
+        for car in cars:
+            car.draw(SCREEN)
+
+        # Draw police
+        for p in police_group:
+            SCREEN.blit(p.image, p.rect.topleft)
+
+        # Draw player
+        player.draw(SCREEN)
+
+        # HUD
+        hud_y = 8
+        draw_text(SCREEN, f"Money: ${player.money}", (10, hud_y))
+        draw_text(SCREEN, f"Health: {int(player.health)}", (140, hud_y))
+        draw_text(SCREEN, f"Wanted: {player.wanted}", (270, hud_y))
+        draw_text(SCREEN, f"In car: {'Yes' if player.in_car else 'No'}", (380, hud_y))
+        draw_text(SCREEN, f"Press K to commit crime (+wanted)  |  E enter/exit car  |  F interact with shop", (10, HEIGHT-30))
+
+        if info_message:
+            draw_text(SCREEN, info_message, (10, HEIGHT-52), color=YELLOW, font=BIG_FONT)
+
+        # Show nearby interactions prompt
+        nearby_car = find_nearby_car(player)
+        if not player.in_car and nearby_car:
+            draw_text(SCREEN, "Near car: Press E to enter", (WIDTH-260, HEIGHT-60))
+        for shop in shops:
+            if is_near_shop(player, shop, radius=64):
+                draw_text(SCREEN, f"Near {shop.name}: Press F to buy", (WIDTH-260, HEIGHT-86))
+
+        # Debug: police count
+        draw_text(SCREEN, f"Police on map: {len(police_group)}", (540, hud_y))
+
+        pygame.display.flip()
+
+    pygame.quit()
+    sys.exit()
+
+if __name__ == "__main__":
+    main()
